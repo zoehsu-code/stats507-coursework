@@ -9,7 +9,8 @@ import numpy as np
 
 DATASET = "HKUSTAudio/VidMuse-V2M-Dataset"
 REVISION = "cb3a422"
-COUNT = 50
+COUNT = 300
+PILOT_COUNT = 50
 LAB_BINS = (8, 8, 8)
 LAB_RANGE = ((0, 100), (-128, 128), (-128, 128))
 
@@ -30,9 +31,11 @@ def download(data, limit):
                                revision=REVISION, local_dir=data)
 
     manifest = Path(fetch("V2M-bench.txt"))
-    ids = [line.strip() for line in manifest.read_text().splitlines() if line.strip()][:COUNT]
-    if len(ids) != COUNT or len(set(ids)) != COUNT:
-        raise ValueError("Expected 50 distinct IDs at the start of the benchmark manifest")
+    ids = [line.strip() for line in manifest.read_text().splitlines() if line.strip()]
+    if len(ids) < limit or len(set(ids)) != len(ids):
+        raise ValueError("Manifest does not contain the requested number of unique IDs")
+    if limit == COUNT and len(ids) != COUNT:
+        raise ValueError(f"Expected {COUNT} benchmark entries, found {len(ids)}")
     selected = [
         {"id": key, "video": f"benchmark/video/{key}.mp4",
          "music": f"benchmark/music/{key}.wav"}
@@ -44,7 +47,9 @@ def download(data, limit):
     for pair in selected[:limit]:
         for field in ("video", "music"):
             try:
-                fetch(pair[field])
+                cached = data / pair[field]
+                if not cached.is_file() or cached.stat().st_size == 0:
+                    fetch(pair[field])
             except (HfHubHTTPError, OSError, RuntimeError) as error:
                 failures.append({"id": pair["id"], "file": pair[field], "error": str(error)})
         print(f"Checked downloads for {pair['id']}", flush=True)
@@ -87,7 +92,9 @@ def analyze(args):
     from video_event_curve.video_io import load_video
 
     sample = json.loads((args.data / "sample.json").read_text())
-    pairs = sample["pairs"][:args.limit]
+    pairs = sample["pairs"][args.offset:args.offset + args.limit]
+    if not pairs:
+        raise ValueError("Requested range contains no manifest entries")
     bundle = load_musicfm(args.device, str(args.cache), args.offline)
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "sample.json").write_text(json.dumps({**sample, "pairs": pairs}, indent=2) + "\n")
@@ -214,13 +221,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("download", "analyze"))
     parser.add_argument("--data", type=Path, required=True)
-    parser.add_argument("--limit", type=int, default=COUNT, choices=range(1, COUNT + 1), metavar="1..50")
+    parser.add_argument("--limit", type=int, default=PILOT_COUNT, choices=range(1, COUNT + 1), metavar="1..300")
+    parser.add_argument("--offset", type=int, default=0, help="Skip this many manifest entries during analysis")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--music-repo", type=Path)
     parser.add_argument("--cache", type=Path, default=Path(".cache/huggingface"))
     parser.add_argument("--device", default="cuda", choices=("cpu", "cuda", "mps"))
     parser.add_argument("--offline", action="store_true")
     args = parser.parse_args()
+    if args.offset < 0 or (args.command == "download" and args.offset):
+        parser.error("--offset must be nonnegative and is only supported for analysis")
     if args.command == "download":
         download(args.data, args.limit)
     else:
